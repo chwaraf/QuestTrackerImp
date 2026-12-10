@@ -1,0 +1,10 @@
+## Interface: 120107, 120105, 16001, 50504, 40402, 38002, 30405, 20506, 11509
+## Title: QuestTrackerImp
+## Notes: Keeps the Blizzard quest/objective tracker rolled up (collapsed), unrolled (always expanded), minimized to Blizzard's own + button, or hidden. Options: ESC > Options > AddOns > QuestTrackerImp, or /qti c | u | m | h
+## Author: Arena.ai Agent Mode
+## Version: 2.1.3
+## IconTexture: Interface\AddOns\QuestTrackerImp\icon.tga
+## DefaultState: enabled
+## SavedVariables: QuestTrackerImpDB
+
+Core.lua
