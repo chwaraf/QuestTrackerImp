@@ -1,5 +1,5 @@
 --[[--------------------------------------------------------------------------
-    QuestTrackerImp - Core.lua   v2.2.3
+    QuestTrackerImp - Core.lua   v2.2.5
 
     Controls the Blizzard objective/quest tracker, permanently.
 
@@ -38,7 +38,6 @@
       /qti m          minimize to Blizzard's + button
       /qti h          hide completely
       /qti options    open the Settings panel
-      /qti sound      toggle muting tracker chimes in hide mode
       /qti reset      restore the stock tracker + defaults
       /qti debug      extended state dump (use when something looks wrong)
       /qtf  /questtrackerforever /questtrackerimp   also work (aliases)
@@ -96,7 +95,6 @@ local state = {
 	optionsCategory = nil,
 	optionsLegacy   = nil,
 	optionRadios    = {},
-	optionSound     = nil,
 }
 
 -- ############################################################################
@@ -106,13 +104,18 @@ local state = {
 -- This file's version, so we can prove which build is running and spot a
 -- stray/second copy of this addon (the one remaining way the same symptoms
 -- can appear: an old folder still loaded from another addons directory).
-local ADDON_VERSION = "2.2.3"
+local ADDON_VERSION = "2.2.5"
+
+-- Snapshot of Blizzard's own sound function. /qti debug reports whether it is
+-- still that exact function, which proves this addon is not sitting on a
+-- Blizzard global (that is the classic way an unrelated protected-function
+-- block gets blamed on an addon).
+local origPlaySoundFileSnapshot = PlaySoundFile
 
 QuestTrackerImpDB = QuestTrackerImpDB or {}
 
 local defaults = {
 	mode      = "collapse", -- "collapse" | "expanded" | "minimize" | "hide"
-	hideSound = true,       -- mute the tracker's notification chimes in hide mode
 }
 
 -- IMPORTANT: never cache the SavedVariables table in a long-lived local.
@@ -164,7 +167,6 @@ EnsureDB()
 -- # Constants & state
 -- ############################################################################
 
-local origPlaySoundFile = PlaySoundFile
 
 -- forward declarations
 local RefreshMinimize
@@ -335,40 +337,6 @@ local function AurasAreSecret()
 end
 
 -- ############################################################################
--- # Sound muting -- active only in hide mode with "sound" enabled
--- ############################################################################
-
-local function IsSoundMutedNow()
-	return B().mode == "hide" and B().hideSound and not InCombat()
-end
-
-local function IsTrackerSoundFile(file)
-	if not file or file == "" then
-		return true -- the tracker chimes pass an empty sound file
-	end
-	return string.find(file, "Objectives", 1, true)
-		or string.find(file, "objective", 1, true)
-		or string.find(file, "QuestTimer", 1, true)
-end
-
--- The tracker plays its chimes via PlaySoundFile(CreateSoundFile(data), channel).
--- While hidden we swallow those calls; everything else passes through untouched.
-PlaySoundFile = function(sound, channel, ...)
-	if type(sound) == "table" and IsSoundMutedNow() then
-		local file = sound.GetSoundFile and select(1, sound:GetSoundFile())
-		if IsTrackerSoundFile(file) then
-			if sound.SetSoundFile then
-				sound:SetSoundFile("")
-			end
-			if sound.Stop then
-				sound:Stop()
-			end
-			return
-		end
-	end
-	return origPlaySoundFile(sound, channel, ...)
-end
-
 -- ############################################################################
 -- # Collapse / expand primitives
 -- #
@@ -618,6 +586,15 @@ local function OnSetCollapsed(self, collapsed)
 	-- The split between collapsed/expanded just changed: the fade state must
 	-- be recomputed (lastWanted alone cannot express "fade only when folded").
 	state.lastHeaderStyleWanted = nil
+	-- Do NOT touch anything while the world map is open. Blizzard re-runs
+	-- container:SetCollapsed() from its own Update() during the map's
+	-- RefreshAllDataProviders (via AcquirePin -> SetPassThroughButtons, which
+	-- is protected since 12.1.5). Any addon frame sitting on that call stack
+	-- makes the pin creation look tainted and the block is reported against
+	-- this addon. The fade is recomputed on the next mode/zone apply instead.
+	if WorldMapFrame and WorldMapFrame:IsShown() then
+		return
+	end
 	QueueRefresh()
 end
 
@@ -684,6 +661,49 @@ end
 
 local DisableManagerFeed -- defined below (hide-mode section)
 
+-- Protected-frame hygiene: showing/hiding the tracker from addon code during
+-- combat taints the managed-frame/panel machinery (tracker OnShow runs
+-- ManageFramePositions -- the same UIParent panel state the world map walks
+-- when it opens). Since 12.1.5 Frame:SetPassThroughButtons is protected, so
+-- that tainted machinery surfaces as "ADDON_ACTION_BLOCKED ... protected
+-- function" blamed on this addon. Never Show/Hide during combat lock; defer
+-- to PLAYER_REGEN_ENABLED instead.
+local pendingVisibility
+
+local visibilityBusy = false -- re-entry guard: Show() inside OnShow recursion
+
+local function SetTrackerShown(tracker, shown)
+	if not tracker or not tracker.IsShown then
+		return
+	end
+	if InCombat() then
+		pendingVisibility = shown -- applied when combat ends
+		return
+	end
+	if visibilityBusy then
+		return
+	end
+	visibilityBusy = true
+	if shown then
+		if not tracker:IsShown() then
+			SafeCall(tracker.Show, tracker)
+		end
+	else
+		if tracker:IsShown() then
+			SafeCall(tracker.Hide, tracker)
+		end
+	end
+	visibilityBusy = false
+end
+
+local function FlushPendingVisibility()
+	local want = pendingVisibility
+	pendingVisibility = nil
+	if want ~= nil then
+		SetTrackerShown(GetTracker(), want)
+	end
+end
+
 -- Does the tracker have anything to draw right now? Blizzard's Update() HIDES
 -- the container when every module is empty ("if prevModule then Show else
 -- Hide"), so forcing a Show on an empty tracker would create a phantom empty
@@ -741,7 +761,7 @@ local function HideTrackerNow(tracker)
 		state.legacyButton:Hide()
 	end
 	if tracker and tracker.IsShown and tracker:IsShown() and not InEditMode() then
-		tracker:Hide()
+		SetTrackerShown(tracker, false)
 	end
 end
 
@@ -933,7 +953,7 @@ local function ApplyMode(explicit)
 		if IsCollapsed(tracker) and (explicit or not state.autoUnrolledThisSession) then
 			state.autoUnrolledThisSession = true
 			if tracker.IsShown and not tracker:IsShown() then
-				SafeCall(tracker.Show, tracker)
+				SetTrackerShown(tracker, true)
 			end
 			ApplyCollapsedState(tracker, false)
 		end
@@ -949,7 +969,7 @@ local function ApplyMode(explicit)
 	-- mode, or Blizzard's own Update() hid it because it had nothing to draw).
 	-- A hidden frame never re-shows itself, so collapse/minimize always Show().
 	if tracker.IsShown and not tracker:IsShown() then
-		SafeCall(tracker.Show, tracker)
+		SetTrackerShown(tracker, true)
 		-- Blizzard's Update() decides visibility again right after a collapse
 		-- change; give it one frame, then insist if we still want it visible.
 		C_Timer.After(0.2, function()
@@ -958,7 +978,7 @@ local function ApplyMode(explicit)
 				local t = GetTracker()
 				if t.IsShown and not t:IsShown() then
 					state.showRetries = (state.showRetries or 0) + 1
-					SafeCall(t.Show, t)
+					SetTrackerShown(t, true)
 					QueueRefresh()
 				end
 			end
@@ -1090,6 +1110,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "EDIT_MODE_LAYOUTS_UPDATED" then
 		ScheduleApply(0.2)
 	elseif event == "PLAYER_REGEN_ENABLED" then
+		FlushPendingVisibility()
 		if B().mode == "hide" then
 			ScheduleApply(0.5)
 		end
@@ -1126,7 +1147,7 @@ watchdog:SetScript("OnUpdate", function(_, delta)
 	if B().mode == "hide" or MinimizeHiddenHere() then
 		state.hiddenTicks = 0
 		if tracker and tracker.IsShown and tracker:IsShown() and not InEditMode() then
-			tracker:Hide()
+			SetTrackerShown(tracker, false)
 		end
 		return
 	end
@@ -1190,7 +1211,7 @@ watchdog:SetScript("OnUpdate", function(_, delta)
 	end
 	if state.hiddenTicks >= patience then
 		state.showRetries = (state.showRetries or 0) + 1
-		SafeCall(tracker.Show, tracker)
+		SetTrackerShown(tracker, true)
 		state.lastHeaderStyleWanted = nil
 		QueueRefresh()
 	end
@@ -1224,7 +1245,7 @@ SetMode = function(raw)
 		local tracker = GetTracker()
 		if tracker and IsCollapsed(tracker) and not InEditMode() then
 			if tracker.IsShown and not tracker:IsShown() then
-				SafeCall(tracker.Show, tracker)
+				SetTrackerShown(tracker, true)
 			end
 			ApplyCollapsedState(tracker, false)
 			state.autoUnrolledThisSession = true
@@ -1239,7 +1260,6 @@ end
 
 ResetToDefaults = function()
 	B().mode = defaults.mode
-	B().hideSound = defaults.hideSound
 	state.manualExpand = false
 	RestoreManagerFeed()
 	local tracker = GetTracker()
@@ -1319,10 +1339,7 @@ local function BuildWidgets(container)
 	OptionsCheck(container, "Hidden completely", y, "hide")
 
 	y = y - 40
-	state.optionSound = OptionsCheck(container, "Mute tracker chimes while hidden", y)
-	state.optionSound:SetScript("OnClick", function(selfb)
-		B().hideSound = selfb:GetChecked() and true or false
-	end)
+
 
 	local reset = CreateFrame("Button", nil, container, "UIPanelButtonTemplate")
 	reset:SetSize(170, 22)
@@ -1346,9 +1363,6 @@ end
 SyncOptionsUI = function()
 	for mode, cb in pairs(state.optionRadios) do
 		cb:SetChecked(B().mode == mode)
-	end
-	if state.optionSound then
-		state.optionSound:SetChecked(B().hideSound and true or false)
 	end
 end
 
@@ -1460,8 +1474,7 @@ local function PrintStatus()
 		B().mode,
 		state.hooked and "modern container" or (type(ObjectiveTracker_Collapse) == "function" and "legacy" or "unknown"))
 	PrintChat("|cffffff00/qti c|r collapse  |cffffff00/qti u|r unroll  |cffffff00/qti m|r minimize  |cffffff00/qti h|r hide")
-	PrintChat("|cffffff00/qti options|r settings  |cffffff00/qti sound|r %s  |cffffff00/qti reset|r  |cffffff00/qti debug|r",
-		B().hideSound and "(chimes muted when hidden)" or "(chimes kept when hidden)")
+	PrintChat("|cffffff00/qti options|r settings  |cffffff00/qti reset|r  |cffffff00/qti debug|r")
 end
 
 local function OnSlashCommand(msg)
@@ -1480,16 +1493,11 @@ local function OnSlashCommand(msg)
 		SetMode(command)
 	elseif command == "options" or command == "config" or command == "settings" then
 		OpenOptions()
-	elseif command == "sound" then
-		B().hideSound = not B().hideSound
-		if SyncOptionsUI then
-			SyncOptionsUI()
-		end
-		PrintChat("Tracker chimes when hidden: |cffffd200%s|r.", B().hideSound and "muted" or "kept")
 	elseif command == "reset" then
 		ResetToDefaults()
 	elseif command == "version" then
-		PrintChat("running build |cffffd200v%s|r", ADDON_VERSION)
+		PrintChat("running build |cffffd200v%s|r  (global PlaySoundFile untouched: %s)", ADDON_VERSION,
+		tostring(PlaySoundFile == origPlaySoundFileSnapshot))
 		FindDuplicateInstalls() -- refresh strayBuild
 		if strayBuild then
 			PrintChat("|cffffd200A second copy of this addon is also loaded (build %s).|r Delete the extra folder.", strayBuild)
