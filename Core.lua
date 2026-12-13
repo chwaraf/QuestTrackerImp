@@ -1,5 +1,5 @@
 --[[--------------------------------------------------------------------------
-    QuestTrackerImp - Core.lua   v2.2.5
+    QuestTrackerImp - Core.lua   v2.2.6
 
     Controls the Blizzard objective/quest tracker, permanently.
 
@@ -104,7 +104,7 @@ local state = {
 -- This file's version, so we can prove which build is running and spot a
 -- stray/second copy of this addon (the one remaining way the same symptoms
 -- can appear: an old folder still loaded from another addons directory).
-local ADDON_VERSION = "2.2.5"
+local ADDON_VERSION = "2.2.6"
 
 -- Snapshot of Blizzard's own sound function. /qti debug reports whether it is
 -- still that exact function, which proves this addon is not sitting on a
@@ -167,6 +167,54 @@ EnsureDB()
 -- # Constants & state
 -- ############################################################################
 
+
+-- ############################################################################
+-- # Secure delegation of BLIZZARD functions (the 12.1.5 fix)
+-- #
+-- # Our collapse/expand/hide calls land on Blizzard's own code:
+-- #   tracker:SetCollapsed()  ->  self:Update()  ->  ManageFramePositions()
+-- #   manager:RemoveAllModules() -> UpdateAll()  ->  same tail
+-- # and ManageFramePositions writes the SHARED secure delegate:
+-- #   FramePositionDelegate:SetAttribute("manage-frame-positions", true)
+-- # ShowUIPanel writes that same delegate for "panel-show". Writing it from
+-- # addon code taints it; the taint lies dormant until the handler next runs
+-- # in combat, which is exactly "ADDON_ACTION_BLOCKED: SetPassThroughButtons
+-- # blamed on us" when the world map opens. (Blizzard fora, long-standing;
+-- # and forever-core #362.)
+-- #
+-- # The fix is the one the same-client addons converged on: run the CLIENT's
+-- # function through the client's secure delegate. Passing Blizzard's own
+-- # function (not a closure we wrote) means the body starts secure and the
+-- # writes it makes stay secure -- forever-core #585 had to switch from a Lua
+-- # closure to the client function for exactly this reason.
+-- ############################################################################
+
+local secureDelegates = {} -- Blizzard fn -> its secure delegate (built once)
+
+local function SecureClientCall(fn, ...)
+	if type(fn) ~= "function" then
+		return false
+	end
+	if type(CreateSecureDelegate) == "function" then
+		local delegate = secureDelegates[fn]
+		if not delegate then
+			local ok, made = pcall(CreateSecureDelegate, fn)
+			if ok and type(made) == "function" then
+				delegate = made
+				secureDelegates[fn] = made
+			end
+		end
+		if delegate then
+			local ok = pcall(delegate, ...)
+			if ok then
+				return true
+			end
+		end
+	end
+	-- No delegate on this client: the old direct call. Fine on clients where
+	-- SetPassThroughButtons is not protected (everything before 12.1.5).
+	return (pcall(fn, ...))
+end
 
 -- forward declarations
 local RefreshMinimize
@@ -384,6 +432,33 @@ local function LegacyForceCollapse()
 	QueueRefresh()
 end
 
+-- The post-hook itself must not run addon code inside Blizzard's call:
+-- SetCollapsed is called from container:Update(), whose tail is
+-- ManageFramePositions() -- a write to the shared FramePositionDelegate that
+-- ShowUIPanel also uses. Addon frames executing in that range taint the rest
+-- of it, which surfaces later as "ADDON_ACTION_BLOCKED: SetPassThroughButtons"
+-- when the world map opens in combat. Carrot hit this on the same client and
+-- removed its tracker hooks over it; we keep the bookkeeping but run it one
+-- frame later, outside Blizzard's stack.
+local OnSetCollapsedBody -- defined below; called one frame later
+local IsPlayerArrowClick -- defined below; needed to snapshot the click at call time
+
+local function OnSetCollapsed(self, collapsed)
+	if self ~= GetTracker() then
+		return
+	end
+	-- Snapshot NOW: these flags describe the call that just happened, and the
+	-- deferred body would otherwise read them after the caller reset them.
+	local weSet = state.weSetCollapsed
+	local wanted = state.wantedCollapsed
+	local arrowClick = IsPlayerArrowClick()
+	C_Timer.After(0, function()
+		if self == GetTracker() and OnSetCollapsedBody then
+			OnSetCollapsedBody(self, collapsed, weSet, wanted, arrowClick)
+		end
+	end)
+end
+
 local function LegacyExpand()
 	local tracker = GetTracker()
 	if type(ObjectiveTracker_Expand) == "function" and IsCollapsed(tracker) then
@@ -426,7 +501,9 @@ local function ApplyCollapsedState(tracker, collapsed)
 		state.playerWantsVisible = false
 		state.forceVisibleUntil = nil
 	end
-	local ok, err = pcall(tracker.SetCollapsed, tracker, collapsed)
+	-- SetCollapsed runs Update() -> ManageFramePositions() -> the shared
+	-- FramePositionDelegate. Run it as the client so that write stays secure.
+	local ok, err = SecureClientCall(tracker.SetCollapsed, tracker, collapsed)
 	state.weSetCollapsed = false
 	state.lastApplyResult = collapsed and "collapse" or "expand"
 	state.lastApplyOk = ok
@@ -529,7 +606,7 @@ end
 -- click deserves the "don't undo a fresh toggle" protection -- treating
 -- Blizzard's login collapse the same way made the scheduled login apply skip
 -- itself silently, which was the "nothing happens until I type /qti m" bug.
-local function IsPlayerArrowClick()
+IsPlayerArrowClick = function()
 	-- 1) How much real time has passed since the last mouse-click frame?
 	--    If the mouse was released right before this call, it is a click.
 	if state.lastMouseDownAt and (GetTime() - state.lastMouseDownAt) < 0.35 then
@@ -551,16 +628,13 @@ local function IsPlayerArrowClick()
 	return false
 end
 
-local function OnSetCollapsed(self, collapsed)
-	if self ~= GetTracker() then
-		return
-	end
+OnSetCollapsedBody = function(self, collapsed, weSet, wanted, arrowClick)
 	-- Bookkeeping only (no writes to Blizzard state, no widget work here).
-	if state.weSetCollapsed and collapsed ~= state.wantedCollapsed then
-		RecordCollapseConflict(state.wantedCollapsed, collapsed)
+	if weSet and collapsed ~= wanted then
+		RecordCollapseConflict(wanted, collapsed)
 	end
 	-- Only a player's own arrow click arms the "leave it alone" window.
-	if not state.weSetCollapsed and IsPlayerArrowClick() then
+	if not weSet and arrowClick then
 		state.playerToggledAt = GetTime()
 		-- The player unrolled it: they want to SEE it. Until they fold it
 		-- again, no content check may keep it hidden ("pressing + hides the
@@ -586,18 +660,12 @@ local function OnSetCollapsed(self, collapsed)
 	-- The split between collapsed/expanded just changed: the fade state must
 	-- be recomputed (lastWanted alone cannot express "fade only when folded").
 	state.lastHeaderStyleWanted = nil
-	-- Do NOT touch anything while the world map is open. Blizzard re-runs
-	-- container:SetCollapsed() from its own Update() during the map's
-	-- RefreshAllDataProviders (via AcquirePin -> SetPassThroughButtons, which
-	-- is protected since 12.1.5). Any addon frame sitting on that call stack
-	-- makes the pin creation look tainted and the block is reported against
-	-- this addon. The fade is recomputed on the next mode/zone apply instead.
-	if WorldMapFrame and WorldMapFrame:IsShown() then
-		return
-	end
 	QueueRefresh()
 end
 
+-- Track real mouse clicks without touching Blizzard's frames: our own frame
+-- listens to the client-wide mouse event. Used to tell a player's arrow click
+-- from Blizzard's own SetCollapsed calls.
 -- Track real mouse clicks without touching Blizzard's frames: our own frame
 -- listens to the client-wide mouse event. Used to tell a player's arrow click
 -- from Blizzard's own SetCollapsed calls.
@@ -847,8 +915,9 @@ DisableManagerFeed = function()
 	end
 	SafeCall(function()
 		manager:SetCanAddModules(false)
-		manager:RemoveAllModules()
 	end)
+	-- RemoveAllModules -> UpdateAll -> container Update -> ManageFramePositions
+	SecureClientCall(manager.RemoveAllModules, manager)
 	return true
 end
 
@@ -902,7 +971,7 @@ local function RestoreManagerFeed()
 				manager:SetModuleContainer(mod, tracker)
 			end
 			if manager.UpdateAll then
-				manager:UpdateAll()
+				SecureClientCall(manager.UpdateAll, manager)
 			end
 		end)
 	end
