@@ -1,5 +1,5 @@
 --[[--------------------------------------------------------------------------
-    QuestTrackerImp - Core.lua   v2.2.6
+    QuestTrackerImp - Core.lua   v2.2.7
 
     Controls the Blizzard objective/quest tracker, permanently.
 
@@ -74,6 +74,10 @@ local state = {
 	hooked        = false, -- modern collapse hooks installed
 	managerOff    = false, -- ObjectiveTrackerManager module feed switched off
 	mawGuardInstalled = false, -- ShouldShowMawBuffs wrapped (12.1 aura-throw fix)
+	mawGuardChecked = false, -- secret-aura probe reached a conclusion?
+	mawGuardDemonstrated = false, -- probe: the original really throws when secret
+	mawGuardViaDelegate = false, -- guard installed as a secure delegate, not a closure
+	secureMechanism = nil, -- delegate | securecallfunction | direct (last SecureClientCall)
 	lastHeaderStyleWanted = nil, -- last value we wrote to the header (nil = never)
 	instanceHideNoticeShown = false, -- chat note for minimize-hidden-in-instance
 	moduleList = nil, -- cached Blizzard tracker module list for feed restore
@@ -104,7 +108,7 @@ local state = {
 -- This file's version, so we can prove which build is running and spot a
 -- stray/second copy of this addon (the one remaining way the same symptoms
 -- can appear: an old folder still loaded from another addons directory).
-local ADDON_VERSION = "2.2.6"
+local ADDON_VERSION = "2.2.7"
 
 -- Snapshot of Blizzard's own sound function. /qti debug reports whether it is
 -- still that exact function, which proves this addon is not sitting on a
@@ -187,32 +191,85 @@ EnsureDB()
 -- # function (not a closure we wrote) means the body starts secure and the
 -- # writes it makes stay secure -- forever-core #585 had to switch from a Lua
 -- # closure to the client function for exactly this reason.
+-- #
+-- # v2.2.7: the delegate alone was not enough. Forever's EnvironmentCleanup
+-- # nils CreateSecureDelegate before gameplay code runs, so v2.2.6 silently
+-- # degraded to a direct call there. SecureClientCall now has a second tier,
+-- # securecallfunction(fn, ...) -- documented to execute fn in its own
+-- # security context -- and only uses a direct call when neither facility
+-- # exists. /qti debug reports which tier actually ran.
 -- ############################################################################
 
 local secureDelegates = {} -- Blizzard fn -> its secure delegate (built once)
 
+-- CreateSecureDelegate cannot be trusted to still exist when gameplay code
+-- runs: Blizzard's EnvironmentCleanup nils it at runtime on the Forever
+-- client (builds 70862/70888 -- forever-core #480/#485/#592; the same report
+-- family as adventure-guide-forever#592, where calling it threw nil).
+-- v2.2.6 checked the global, found nil, and SILENTLY fell back to a direct
+-- tainted call -- so on those clients the delegate fix never ran at all and
+-- SetCollapsed at login kept poisoning FramePositionDelegate, which then
+-- surfaced as ADDON_ACTION_BLOCKED (PerformEmote / SetPassThroughButtons)
+-- when the world map opened in combat. Capture the factory at load time (it
+-- may still exist then, before cleanup) and always re-check the global.
+local capturedDelegateFactory = nil
+if type(CreateSecureDelegate) == "function" then
+	capturedDelegateFactory = CreateSecureDelegate
+end
+
+local function GetSecureDelegateFactory()
+	if type(CreateSecureDelegate) == "function" then
+		return CreateSecureDelegate
+	end
+	return capturedDelegateFactory
+end
+
 local function SecureClientCall(fn, ...)
 	if type(fn) ~= "function" then
-		return false
+		return false, "attempt to call a non-function"
 	end
-	if type(CreateSecureDelegate) == "function" then
-		local delegate = secureDelegates[fn]
+	-- Tier 1: a secure delegate wrapping Blizzard's own function.
+	local factory = GetSecureDelegateFactory()
+	local delegate = nil
+	if factory then
+		delegate = secureDelegates[fn]
 		if not delegate then
-			local ok, made = pcall(CreateSecureDelegate, fn)
+			local ok, made = pcall(factory, fn)
 			if ok and type(made) == "function" then
 				delegate = made
 				secureDelegates[fn] = made
 			end
 		end
-		if delegate then
-			local ok = pcall(delegate, ...)
-			if ok then
-				return true
-			end
-		end
 	end
-	-- No delegate on this client: the old direct call. Fine on clients where
-	-- SetPassThroughButtons is not protected (everything before 12.1.5).
+	if delegate then
+		local ok, err = pcall(delegate, ...)
+		state.secureMechanism = "delegate"
+		if ok then
+			return true
+		end
+		-- The function ran securely and errored. Do NOT retry it directly
+		-- (that is exactly the tainted call this exists to avoid, and its
+		-- side effects may be half-done).
+		return false, err
+	end
+	-- Tier 2: securecallfunction. Runs Blizzard's function in its OWN
+	-- security context, so caller taint never enters it and its writes stay
+	-- secure; a secure caller would also be restored afterwards. This is
+	-- the path forever-core verified in game on Forever builds without
+	-- CreateSecureDelegate (their OpenSettings/OpenMap helpers). Errors
+	-- inside fn are reported by the client error handler instead of
+	-- propagating, so success is judged by callers verifying the result
+	-- (ApplyCollapsedState re-reads IsCollapsed; the watchdog re-reads
+	-- IsShown) -- hence `true` here means "ran securely", not "no error".
+	if type(securecallfunction) == "function" then
+		state.secureMechanism = "securecallfunction"
+		securecallfunction(fn, ...)
+		return true
+	end
+	-- Tier 3 (last resort, ancient clients only): no secure-call facility
+	-- exists, so call directly. Those clients predate the protected
+	-- SetPassThroughButtons/PerformEmote regime this guards against.
+	state.secureMechanism = "direct (no secure call available)"
 	return (pcall(fn, ...))
 end
 
@@ -427,7 +484,7 @@ local function LegacyForceCollapse()
 		if DBQuestLog and DBQuestLog.QuestLog and DBQuestLog.QuestLog.questsAreCollapsed ~= nil then
 			DBQuestLog.QuestLog.questsAreCollapsed = true
 		end
-		SafeCall(ObjectiveTracker_Collapse)
+		SecureClientCall(ObjectiveTracker_Collapse)
 	end
 	QueueRefresh()
 end
@@ -465,7 +522,7 @@ local function LegacyExpand()
 		if DBQuestLog and DBQuestLog.QuestLog and DBQuestLog.QuestLog.questsAreCollapsed ~= nil then
 			DBQuestLog.QuestLog.questsAreCollapsed = false
 		end
-		SafeCall(ObjectiveTracker_Expand)
+		SecureClientCall(ObjectiveTracker_Expand)
 	end
 	QueueRefresh()
 end
@@ -531,14 +588,23 @@ end
 -- # when C_Secrets says auras are secret to tainted code, answer false --
 -- # the Maw/Torghast buff surface it gates is legacy content anyway.
 -- #
--- # Cost, accepted knowingly: assigning this Blizzard global taints it for
--- # every later reader (Aurora documents the same trade-off). All of its
--- # readers (MawBuffsContainer update, scenario tracker layout) already sit
--- # inside the tainted tracker set, so nothing regresses; the alternative is
--- # an error that aborts the tracker update entirely.
+-- # Cost, NOT accepted blindly any more (v2.2.7): client probes of the taint
+-- # model show a tainted closure called plainly from secure code taints the
+-- # REST of that secure call -- here the tracker Update() tail that writes
+-- # FramePositionDelegate -- so an always-on replacement global can itself be
+-- # the thing blamed for ADDON_ACTION_BLOCKED on the next combat map open.
+-- # Two defences: (1) PROBE first -- install only on a client where the
+-- # original demonstrably throws while auras are secret (fixed builds such as
+-- # 12.1.7 never get the replacement at all; with every other taint source in
+-- # this addon gone, secure tracker updates cannot hit the bug there anyway);
+-- # (2) prefer installing CreateSecureDelegate(original) -- Blizzard code then
+-- # calls a client-made secure function, no addon closure ever runs in the
+-- # tracker path -- and fall back to the plain closure only when no delegate
+-- # factory exists on a demonstrably buggy build.
 -- ############################################################################
 
 local MAW_GUARD_ERRS = {} -- signature -> count of unexpected errors already printed
+local origShouldShowMawBuffs -- Blizzard's original, captured before any wrap
 
 local function ShouldShowMawBuffsGuard()
 	local C_SecretsAPI = _G.C_Secrets
@@ -566,14 +632,95 @@ local function ShouldShowMawBuffsGuard()
 	return false
 end
 
+-- Does this build actually need the guard? Only a conclusive probe counts:
+-- while auras are secret to tainted code, call the original from here (this
+-- event handler runs tainted, exactly like a tainted tracker update). If it
+-- returns, the build is fixed (12.1.7+) and the guard must NEVER be
+-- installed -- on such a build it would be pure taint with zero benefit.
+-- If auras are not secret right now the probe proves nothing either way, so
+-- stay uninstalled and unprobed; PLAYER_ENTERING_WORLD retries it in
+-- instanced content, where the secret rules are active.
+local function MawBuffsThrowIsDemonstrated()
+	if state.mawGuardChecked then
+		return state.mawGuardDemonstrated
+	end
+	local current = _G.ShouldShowMawBuffs
+	if type(current) ~= "function" or current == ShouldShowMawBuffsGuard then
+		return state.mawGuardInstalled
+	end
+	origShouldShowMawBuffs = origShouldShowMawBuffs or current
+	if not HasSecretAuraSystem() then
+		-- No secret-aura regime on this client: the throw cannot happen.
+		state.mawGuardChecked = true
+		state.mawGuardDemonstrated = false
+		return false
+	end
+	if not AurasAreSecret() then
+		return false -- inconclusive for now; do not latch a verdict
+	end
+	local ok = pcall(origShouldShowMawBuffs)
+	state.mawGuardChecked = true
+	state.mawGuardDemonstrated = not ok
+	return not ok
+end
+
+-- Preferred wrap for a demonstrably buggy build: store a secure delegate of
+-- the ORIGINAL in the global slot. Blizzard's own code then calls a
+-- client-made secure function (the original runs in its own secure context,
+-- so its aura read cannot throw and no addon closure runs in the tracker
+-- path to taint the Update() tail). The slot write itself goes through
+-- securecallfunction(rawset, ...) so the slot stays secure for its readers.
+-- Returns false (restoring the original) if anything about it misbehaves.
+local function TryInstallDelegateMawGuard(orig)
+	local factory = GetSecureDelegateFactory()
+	if not factory then
+		return false
+	end
+	local okMade, delegate = pcall(factory, orig)
+	if not okMade or type(delegate) ~= "function" then
+		return false
+	end
+	local function WriteSlot(value)
+		if type(securecallfunction) == "function" and type(rawset) == "function" then
+			securecallfunction(rawset, _G, "ShouldShowMawBuffs", value)
+		else
+			_G.ShouldShowMawBuffs = value
+		end
+	end
+	WriteSlot(delegate)
+	if _G.ShouldShowMawBuffs ~= delegate then
+		WriteSlot(orig)
+		return false
+	end
+	local okCall = pcall(_G.ShouldShowMawBuffs)
+	if not okCall then
+		WriteSlot(orig)
+		return false
+	end
+	return true
+end
+
 local function InstallShouldShowMawBuffsGuard()
 	if state.mawGuardInstalled then
 		return true
 	end
-	if type(_G.ShouldShowMawBuffs) ~= "function" or _G.ShouldShowMawBuffs == ShouldShowMawBuffsGuard then
+	if type(_G.ShouldShowMawBuffs) ~= "function" then
 		return false
 	end
-	origShouldShowMawBuffs = _G.ShouldShowMawBuffs
+	origShouldShowMawBuffs = origShouldShowMawBuffs or _G.ShouldShowMawBuffs
+	if _G.ShouldShowMawBuffs == ShouldShowMawBuffsGuard then
+		state.mawGuardInstalled = true
+		return true
+	end
+	if not MawBuffsThrowIsDemonstrated() then
+		return false
+	end
+	-- Demonstrably buggy build: wrap it, delegate first, closure last.
+	if TryInstallDelegateMawGuard(origShouldShowMawBuffs) then
+		state.mawGuardInstalled = true
+		state.mawGuardViaDelegate = true
+		return true
+	end
 	_G.ShouldShowMawBuffs = ShouldShowMawBuffsGuard
 	state.mawGuardInstalled = true
 	return true
@@ -719,11 +866,14 @@ local function SetHeaderMinimizedStyle(header, wanted)
 	end
 	state.lastHeaderStyleWanted = wanted
 
+	-- Written through SecureClientCall like every other Blizzard write: a
+	-- direct SetAlpha from addon execution taints the header objects (and,
+	-- via the tracker layout that follows, the shared panel delegate).
 	if header.Text and header.Text.SetAlpha then
-		SafeCall(header.Text.SetAlpha, header.Text, wanted and 0 or 1)
+		SecureClientCall(header.Text.SetAlpha, header.Text, wanted and 0 or 1)
 	end
 	if header.Background and header.Background.SetAlpha then
-		SafeCall(header.Background.SetAlpha, header.Background, wanted and 0 or 1)
+		SecureClientCall(header.Background.SetAlpha, header.Background, wanted and 0 or 1)
 	end
 end
 
@@ -752,13 +902,18 @@ local function SetTrackerShown(tracker, shown)
 		return
 	end
 	visibilityBusy = true
+	-- Show()/Hide() trigger the tracker's OnShow -> ManageFramePositions ->
+	-- FramePositionDelegate write. Out of combat that direct call is just as
+	-- tainting (the taint persists in the delegate for the NEXT combat panel
+	-- open -- the PerformEmote block), so it goes through the secure tier
+	-- too; the combat defer above is now belt-and-braces, not the fix.
 	if shown then
 		if not tracker:IsShown() then
-			SafeCall(tracker.Show, tracker)
+			SecureClientCall(tracker.Show, tracker)
 		end
 	else
 		if tracker:IsShown() then
-			SafeCall(tracker.Hide, tracker)
+			SecureClientCall(tracker.Hide, tracker)
 		end
 	end
 	visibilityBusy = false
@@ -913,9 +1068,9 @@ DisableManagerFeed = function()
 	if manager.canAddModules == false then
 		return true
 	end
-	SafeCall(function()
-		manager:SetCanAddModules(false)
-	end)
+	if manager.SetCanAddModules then
+		SecureClientCall(manager.SetCanAddModules, manager, false)
+	end
 	-- RemoveAllModules -> UpdateAll -> container Update -> ManageFramePositions
 	SecureClientCall(manager.RemoveAllModules, manager)
 	return true
@@ -927,17 +1082,19 @@ local function RestoreManagerFeed()
 	end
 	local manager = ObjectiveTrackerManager
 	state.managerOff = false
-	SafeCall(function()
-		if manager.SetCanAddModules then
-			manager:SetCanAddModules(true)
-		end
-		if manager.Init then
-			manager:Init() -- Blizzard's own path: re-adds the container + every module
-		end
-		if manager.UpdateAll then
-			manager:UpdateAll()
-		end
-	end)
+	-- Each step is Blizzard's own function run through the secure tier:
+	-- Init()/UpdateAll() land on the same ManageFramePositions tail as
+	-- SetCollapsed, so a direct call here tainted the shared delegate on
+	-- every mode switch out of hide/instance-minimize.
+	if manager.SetCanAddModules then
+		SecureClientCall(manager.SetCanAddModules, manager, true)
+	end
+	if manager.Init then
+		SecureClientCall(manager.Init, manager) -- re-adds the container + every module
+	end
+	if manager.UpdateAll then
+		SecureClientCall(manager.UpdateAll, manager)
+	end
 
 	-- Verify the modules really came back; if a client's Init() doesn't do it,
 	-- re-add them ourselves through Blizzard's own module list.
@@ -948,32 +1105,34 @@ local function RestoreManagerFeed()
 		gotModules = ok and has
 	end
 	if not gotModules and type(manager.SetModuleContainer) == "function" then
-		SafeCall(function()
-			local list = state.moduleList
-			if not list then
-				list = {}
-				for _, name in ipairs({
-					"ScenarioObjectiveTracker", "UIWidgetObjectiveTracker",
-					"CampaignQuestObjectiveTracker", "QuestObjectiveTracker",
-					"AdventureObjectiveTracker", "AchievementObjectiveTracker",
-					"MonthlyActivitiesObjectiveTracker", "InitiativeTasksObjectiveTracker",
-					"ProfessionsRecipeTracker", "BonusObjectiveTracker", "WorldQuestObjectiveTracker",
-				}) do
-					local mod = _G[name]
-					if mod then
-						table.insert(list, mod)
-					end
+		-- Build the (rarely needed) module list with plain reads, then hand
+		-- it to Blizzard's own manager methods through the secure tier.
+		local list = state.moduleList
+		if not list then
+			list = {}
+			for _, name in ipairs({
+				"ScenarioObjectiveTracker", "UIWidgetObjectiveTracker",
+				"CampaignQuestObjectiveTracker", "QuestObjectiveTracker",
+				"AdventureObjectiveTracker", "AchievementObjectiveTracker",
+				"MonthlyActivitiesObjectiveTracker", "InitiativeTasksObjectiveTracker",
+				"ProfessionsRecipeTracker", "BonusObjectiveTracker", "WorldQuestObjectiveTracker",
+			}) do
+				local mod = _G[name]
+				if mod then
+					table.insert(list, mod)
 				end
-				state.moduleList = list
 			end
-			manager:AssignModulesOrder(list)
-			for _, mod in ipairs(list) do
-				manager:SetModuleContainer(mod, tracker)
-			end
-			if manager.UpdateAll then
-				SecureClientCall(manager.UpdateAll, manager)
-			end
-		end)
+			state.moduleList = list
+		end
+		if manager.AssignModulesOrder then
+			SecureClientCall(manager.AssignModulesOrder, manager, list)
+		end
+		for _, mod in ipairs(list) do
+			SecureClientCall(manager.SetModuleContainer, manager, mod, tracker)
+		end
+		if manager.UpdateAll then
+			SecureClientCall(manager.UpdateAll, manager)
+		end
 	end
 end
 
@@ -1163,6 +1322,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
 		-- the tracker seconds after the player clicked + at login/zoning --
 		-- the "press + and it auto-rolls again" bug.
 		state.autoUnrolledThisSession = false -- each login/zone may re-unroll once
+		-- Secret auras are only active in instanced content, so this is where
+		-- the Maw-guard probe can reach its verdict (and install on buggy
+		-- builds before the first scenario layout there).
+		InstallShouldShowMawBuffsGuard()
 		ScheduleApply(0.5)
 		ScheduleApply(0.6, PrintLoginNotice)
 		if not state.optionsBuilt and BuildOptionsUI then
@@ -1332,8 +1495,10 @@ ResetToDefaults = function()
 	state.manualExpand = false
 	RestoreManagerFeed()
 	local tracker = GetTracker()
-	if tracker and tracker.Show then
-		tracker:Show()
+	if tracker then
+		-- Through SetTrackerShown: secure-tier Show and combat deferral,
+		-- instead of a raw tracker:Show() that bypassed both.
+		SetTrackerShown(tracker, true)
 	end
 	ApplyMode(true)
 	if SyncOptionsUI then
@@ -1603,6 +1768,10 @@ local function OnSlashCommand(msg)
 				tostring(state.lastApplyResult), tostring(state.lastApplyOk), tostring(state.lastApplyErr),
 				tostring(state.showRetries), tostring(state.hiddenTicks))
 		end
+		PrintChat("secureCall=%s mawGuard=%s checked=%s buggy=%s viaDelegate=%s",
+			tostring(state.secureMechanism), tostring(state.mawGuardInstalled),
+			tostring(state.mawGuardChecked), tostring(state.mawGuardDemonstrated),
+			tostring(state.mawGuardViaDelegate))
 		-- Account-specific troubleshooting: which character/account is this,
 		-- and is there a leftover legacy file on it?
 		local char = (UnitName and UnitName("player")) or "?"
