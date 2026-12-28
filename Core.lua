@@ -597,15 +597,19 @@ end
 -- # original demonstrably throws while auras are secret (fixed builds such as
 -- # 12.1.7 never get the replacement at all; with every other taint source in
 -- # this addon gone, secure tracker updates cannot hit the bug there anyway);
--- # (2) prefer installing CreateSecureDelegate(original) -- Blizzard code then
+-- # (2) install only CreateSecureDelegate(original) -- Blizzard code then
 -- # calls a client-made secure function, no addon closure ever runs in the
--- # tracker path -- and fall back to the plain closure only when no delegate
--- # factory exists on a demonstrably buggy build.
+-- # tracker path -- and install nothing at all when no delegate factory
+-- # exists: a plain closure would re-poison the delegate tail, whereas the
+-- # now-secure tracker path means Blizzard calls the original securely and
+-- # its aura read cannot throw.
 -- ############################################################################
 
 local MAW_GUARD_ERRS = {} -- signature -> count of unexpected errors already printed
 local origShouldShowMawBuffs -- Blizzard's original, captured before any wrap
 
+-- Retained for detection (another copy/addon may have installed it); this
+-- addon itself no longer installs a plain closure -- see Install below.
 local function ShouldShowMawBuffsGuard()
 	local C_SecretsAPI = _G.C_Secrets
 	if type(C_SecretsAPI) == "table" and type(C_SecretsAPI.ShouldAurasBeSecret) == "function" then
@@ -715,15 +719,22 @@ local function InstallShouldShowMawBuffsGuard()
 	if not MawBuffsThrowIsDemonstrated() then
 		return false
 	end
-	-- Demonstrably buggy build: wrap it, delegate first, closure last.
+	-- Demonstrably buggy build: wrap it ONLY as a secure delegate. There is
+	-- deliberately no plain-closure fallback: a tainted closure called
+	-- plainly from LayoutContents taints the rest of that secure call,
+	-- including the FramePositionDelegate write in the Update() tail -- the
+	-- exact PerformEmote block this build fixes. With no delegate factory
+	-- available we leave the original in place instead: every other write
+	-- in this addon now runs through the secure tier, so Blizzard's own
+	-- tracker updates stay secure and the original's aura read cannot throw
+	-- on our account. (It can still throw if some OTHER addon taints the
+	-- tracker path -- upstream bug WoWUIBugs #882, fixed in 12.1.7.)
 	if TryInstallDelegateMawGuard(origShouldShowMawBuffs) then
 		state.mawGuardInstalled = true
 		state.mawGuardViaDelegate = true
 		return true
 	end
-	_G.ShouldShowMawBuffs = ShouldShowMawBuffsGuard
-	state.mawGuardInstalled = true
-	return true
+	return false
 end
 
 -- ############################################################################
