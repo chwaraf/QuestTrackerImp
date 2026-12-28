@@ -1,5 +1,5 @@
 --[[--------------------------------------------------------------------------
-    QuestTrackerImp - Core.lua   v2.2.7
+    QuestTrackerImp - Core.lua   v2.2.8
 
     Controls the Blizzard objective/quest tracker, permanently.
 
@@ -78,6 +78,9 @@ local state = {
 	mawGuardDemonstrated = false, -- probe: the original really throws when secret
 	mawGuardViaDelegate = false, -- guard installed as a secure delegate, not a closure
 	secureMechanism = nil, -- delegate | securecallfunction | direct (last SecureClientCall)
+	driverHidden = false, -- visibility state driver currently hides the tracker
+	alphaCovered = false, -- we forced tracker alpha to 0 (driver-pending cover)
+	nativeAlpha = 1, -- tracker alpha to restore when un-covering
 	lastHeaderStyleWanted = nil, -- last value we wrote to the header (nil = never)
 	instanceHideNoticeShown = false, -- chat note for minimize-hidden-in-instance
 	moduleList = nil, -- cached Blizzard tracker module list for feed restore
@@ -108,7 +111,7 @@ local state = {
 -- This file's version, so we can prove which build is running and spot a
 -- stray/second copy of this addon (the one remaining way the same symptoms
 -- can appear: an old folder still loaded from another addons directory).
-local ADDON_VERSION = "2.2.7"
+local ADDON_VERSION = "2.2.8"
 
 -- Snapshot of Blizzard's own sound function. /qti debug reports whether it is
 -- still that exact function, which proves this addon is not sitting on a
@@ -540,6 +543,48 @@ end
 -- mode-owned, and install ShouldShowMawBuffsGuard() below so the throw itself
 -- can never happen. Everything that happens *after a player click* is left to
 -- Blizzard -- we never re-collapse in response to the player.
+-- Preferred collapse path (v2.2.8): click Blizzard's OWN header toggle
+-- button through a SecureActionButtonTemplate clicker. The secure button's
+-- handler runs in the restricted environment and clicks the client button,
+-- whose OnToggle then calls SetCollapsed entirely inside client execution
+-- -- no addon code, securecallfunction or otherwise, ever sits on the call
+-- stack, so the isCollapsed field and the managed-frame slots the Update()
+-- tail writes stay secure on every client (this is the route PetBattle/quest
+-- addons are told to use for watch-list changes on Forever too). The button
+-- toggles, so it is only clicked when the wanted state differs, and the
+-- result is verified; on any mismatch (button missing, different template
+-- field names, in combat) we fall back to the secure-tier SetCollapsed.
+local collapseClicker -- our SecureActionButtonTemplate clicker (lazy)
+
+local function GetCollapseClicker()
+	if collapseClicker then
+		return collapseClicker
+	end
+	if type(CreateFrame) ~= "function" or InCombat() then
+		return nil -- secure frames must be configured out of combat
+	end
+	local ok, btn = pcall(CreateFrame, "Button", nil, nil, "SecureActionButtonTemplate")
+	if not ok or not btn then
+		return nil
+	end
+	pcall(function()
+		btn:SetSize(2, 2)
+		btn:SetAlpha(0)
+		btn:EnableMouse(false)
+	end)
+	collapseClicker = btn
+	return btn
+end
+
+local function FindHeaderToggleButton(tracker)
+	local header = tracker and tracker.Header
+	if not header then
+		return nil
+	end
+	return header.MinimizeButton or header.ExpandButton
+		or header.CollapseButton or header.ToggleButton
+end
+
 local function ApplyCollapsedState(tracker, collapsed)
 	if not HasModernAPI(tracker) then
 		if collapsed then
@@ -557,6 +602,26 @@ local function ApplyCollapsedState(tracker, collapsed)
 	if collapsed then
 		state.playerWantsVisible = false
 		state.forceVisibleUntil = nil
+	end
+	-- Tier 0: secure-button click on Blizzard's own toggle (see above).
+	if not InCombat() then
+		local target = FindHeaderToggleButton(tracker)
+		local clicker = target and GetCollapseClicker() or nil
+		if clicker and target then
+			local okCfg = pcall(function()
+				clicker:SetAttribute("type", "click")
+				clicker:SetAttribute("clickbutton", target)
+			end)
+			local okClick = okCfg and pcall(clicker.Click, clicker) or false
+			if okClick and IsCollapsed(tracker) == collapsed then
+				state.weSetCollapsed = false
+				state.secureMechanism = "secure-button-click"
+				state.lastApplyResult = collapsed and "collapse" or "expand"
+				state.lastApplyOk = true
+				state.lastApplyErr = nil
+				return true
+			end
+		end
 	end
 	-- SetCollapsed runs Update() -> ManageFramePositions() -> the shared
 	-- FramePositionDelegate. Run it as the client so that write stays secure.
@@ -701,6 +766,16 @@ local function TryInstallDelegateMawGuard(orig)
 		WriteSlot(orig)
 		return false
 	end
+	-- Self-check: if the slot write ended up tainted anyway (client-specific
+	-- rawset/securecall semantics), every later secure reader of this global
+	-- taints itself -- uninstall rather than poison the tracker path.
+	if type(issecurevariable) == "function" then
+		local okSecure, secure = pcall(issecurevariable, "ShouldShowMawBuffs")
+		if okSecure and not secure then
+			WriteSlot(orig)
+			return false
+		end
+	end
 	return true
 end
 
@@ -842,6 +917,18 @@ local function InstallHooks()
 	-- Post-hook: observes the state; changes nothing inside the secure call.
 	hooksecurefunc(tracker, "SetCollapsed", OnSetCollapsed)
 
+	-- Alpha cover for driver-pending hides (see SetTrackerShown): Blizzard
+	-- may natively Show() the tracker between state-driver ticks; if we have
+	-- it alpha-hidden, keep it invisible immediately. HookScript (chained,
+	-- after the original handler) like ForeverCore's tracker hide.
+	if type(tracker.HookScript) == "function" then
+		tracker:HookScript("OnShow", function()
+			if state.alphaCovered and tracker.SetAlpha then
+				SecureClientCall(tracker.SetAlpha, tracker, 0)
+			end
+		end)
+	end
+
 	state.hooked = true
 	-- snapshot the hooked functions so /qti debug can tell if another addon
 	-- replaced them afterwards (post-hooks/monkey-patches are per-character)
@@ -890,40 +977,106 @@ end
 
 local DisableManagerFeed -- defined below (hide-mode section)
 
--- Protected-frame hygiene: showing/hiding the tracker from addon code during
--- combat taints the managed-frame/panel machinery (tracker OnShow runs
--- ManageFramePositions -- the same UIParent panel state the world map walks
--- when it opens). Since 12.1.5 Frame:SetPassThroughButtons is protected, so
--- that tainted machinery surfaces as "ADDON_ACTION_BLOCKED ... protected
--- function" blamed on this addon. Never Show/Hide during combat lock; defer
--- to PLAYER_REGEN_ENABLED instead.
+-- Protected-frame hygiene (v2.2.8): the tracker is a MANAGED frame. Its
+-- OnShow/OnHide scripts maintain the shared managed-layout slots
+-- (RightManagedFrameContainer.showingFrames/.dirty) and write the shared
+-- FramePositionDelegate. ForeverCore proved on this client that running
+-- those scripts from addon code -- even out of combat, even via
+-- securecallfunction around the C Show/Hide -- writes those slots under
+-- the addon's taint, and the next secure layout/panel pass (world map in
+-- combat) is then blamed on that addon (#608/#749: "ForeverCore no longer
+-- calls the tracker's Show or Hide"). So visibility is now driven exactly
+-- like ForeverCore does it:
+--   * hide: alpha-cover immediately (safe even in combat; HookScript OnShow
+--     re-covers native Shows between driver ticks), then register the
+--     secure visibility state driver ("hide") once combat ends -- the
+--     driver runs the native Hide securely, including in combat.
+--   * show: restore alpha, register driver "show" (applies securely), then
+--     unregister it.
+-- Clients without RegisterStateDriver fall back to the secure-tier
+-- Show/Hide (legacy behaviour, pre-managed-frame clients).
 local pendingVisibility
 
-local visibilityBusy = false -- re-entry guard: Show() inside OnShow recursion
+local visibilityBusy = false -- re-entry guard: driver tick inside Show recursion
+
+local function CoverTrackerAlpha(tracker)
+	if state.alphaCovered or not tracker.SetAlpha then
+		return
+	end
+	local ok, alpha = pcall(tracker.GetAlpha, tracker)
+	if ok and type(alpha) == "number" then
+		state.nativeAlpha = alpha
+	end
+	if SecureClientCall(tracker.SetAlpha, tracker, 0) then
+		state.alphaCovered = true
+	end
+end
+
+local function UncoverTrackerAlpha(tracker)
+	if not state.alphaCovered then
+		return
+	end
+	state.alphaCovered = false
+	if tracker.SetAlpha then
+		SecureClientCall(tracker.SetAlpha, tracker, state.nativeAlpha or 1)
+	end
+end
+
+local function DriveTrackerVisibility(tracker, shown)
+	-- Returns true if the state driver handled it.
+	if type(RegisterStateDriver) ~= "function" then
+		return false
+	end
+	if shown then
+		pcall(RegisterStateDriver, tracker, "visibility", "show")
+		if type(UnregisterStateDriver) == "function" then
+			pcall(UnregisterStateDriver, tracker, "visibility")
+		end
+		state.driverHidden = false
+		state.secureMechanism = "state-driver-show"
+	else
+		if not state.driverHidden then
+			pcall(RegisterStateDriver, tracker, "visibility", "hide")
+			state.driverHidden = true
+		end
+		state.secureMechanism = "state-driver-hide"
+	end
+	return true
+end
 
 local function SetTrackerShown(tracker, shown)
 	if not tracker or not tracker.IsShown then
 		return
 	end
 	if InCombat() then
-		pendingVisibility = shown -- applied when combat ends
+		pendingVisibility = shown -- driver changes wait for combat end
+		if not shown then
+			-- Alpha cover is safe in combat and hides it right now.
+			CoverTrackerAlpha(tracker)
+		end
 		return
 	end
 	if visibilityBusy then
 		return
 	end
 	visibilityBusy = true
-	-- Show()/Hide() trigger the tracker's OnShow -> ManageFramePositions ->
-	-- FramePositionDelegate write. Out of combat that direct call is just as
-	-- tainting (the taint persists in the delegate for the NEXT combat panel
-	-- open -- the PerformEmote block), so it goes through the secure tier
-	-- too; the combat defer above is now belt-and-braces, not the fix.
 	if shown then
-		if not tracker:IsShown() then
-			SecureClientCall(tracker.Show, tracker)
+		local needsShow = not tracker:IsShown()
+		UncoverTrackerAlpha(tracker)
+		if state.driverHidden or needsShow then
+			if not DriveTrackerVisibility(tracker, true) and needsShow then
+				SecureClientCall(tracker.Show, tracker)
+			end
 		end
 	else
-		if tracker:IsShown() then
+		if state.driverHidden and state.alphaCovered then
+			-- Already driver-hidden and covered; the driver re-hides any
+			-- native Show securely on its next tick.
+			visibilityBusy = false
+			return
+		end
+		CoverTrackerAlpha(tracker)
+		if not DriveTrackerVisibility(tracker, false) and tracker:IsShown() then
 			SecureClientCall(tracker.Hide, tracker)
 		end
 	end
@@ -994,7 +1147,9 @@ local function HideTrackerNow(tracker)
 	if state.legacyButton then
 		state.legacyButton:Hide()
 	end
-	if tracker and tracker.IsShown and tracker:IsShown() and not InEditMode() then
+	-- Not gated on IsShown(): the driver must be registered even if Blizzard
+	-- currently has it hidden, so future native Shows stay hidden too.
+	if tracker and tracker.IsShown and not InEditMode() then
 		SetTrackerShown(tracker, false)
 	end
 end
@@ -1160,7 +1315,11 @@ local function ApplyMode(explicit)
 	InstallHooks()
 
 	if InEditMode() then
-		-- Let the player position the tracker freely while Edit Mode is active.
+		-- Let the player position the tracker freely while Edit Mode is
+		-- active: release any driver hide / alpha cover we imposed.
+		if state.driverHidden or state.alphaCovered then
+			SetTrackerShown(tracker, true)
+		end
 		QueueRefresh()
 		return
 	end
@@ -1387,9 +1546,12 @@ watchdog:SetScript("OnUpdate", function(_, delta)
 	local tracker = GetTracker()
 
 	-- (a) hide / minimize-in-instance: keep the frame hidden. Nothing else.
+	-- Not gated on IsShown(): SetTrackerShown registers/keeps the secure
+	-- visibility driver even while Blizzard currently has it hidden, and
+	-- early-outs once driver-hidden + alpha-covered.
 	if B().mode == "hide" or MinimizeHiddenHere() then
 		state.hiddenTicks = 0
-		if tracker and tracker.IsShown and tracker:IsShown() and not InEditMode() then
+		if tracker and tracker.IsShown and not InEditMode() then
 			SetTrackerShown(tracker, false)
 		end
 		return
@@ -1714,6 +1876,44 @@ _G.QuestTrackerImp = {
 -- # Slash commands
 -- ############################################################################
 
+-- Taint slot probe for /qti debug (v2.2.8): reports, per key slot, whether
+-- the slot is secure or carries an addon's taint -- issecurevariable()
+-- answers (isSecure, taintSource). Run this in a battleground after the map
+-- error: any "TAINTED-BY-QuestTrackerImp" slot names the exact write that
+-- poisoned the shared managed-frame/panel machinery. Read-only.
+local function TaintProbeLine()
+	if type(issecurevariable) ~= "function" then
+		return "taintProbe: issecurevariable unavailable on this client"
+	end
+	local parts = {}
+	local function slot(label, ...)
+		local ok, secure, source = pcall(issecurevariable, ...)
+		if not ok then
+			table.insert(parts, label .. "=error")
+		elseif secure then
+			table.insert(parts, label .. "=secure")
+		else
+			table.insert(parts, label .. "=TAINTED-BY-" .. tostring(source))
+		end
+	end
+	slot("MawGlobal", "ShouldShowMawBuffs")
+	slot("FramePosDelegate", "FramePositionDelegate")
+	local tracker = GetTracker()
+	if tracker then
+		slot("trk.isCollapsed", tracker, "isCollapsed")
+		slot("trk.collapsed", tracker, "collapsed")
+		slot("trk.dirty", tracker, "dirty")
+		slot("trk.isDirty", tracker, "isDirty")
+		slot("trk.SetCollapsed", tracker, "SetCollapsed")
+	end
+	local managed = _G.RightManagedFrameContainer
+	if type(managed) == "table" then
+		slot("RMFC.showingFrames", managed, "showingFrames")
+		slot("RMFC.dirty", managed, "dirty")
+	end
+	return "taintProbe: " .. table.concat(parts, " ")
+end
+
 local function PrintStatus()
 	PrintChat("mode = |cffffd200%s|r |cff808080(API: %s)|r",
 		B().mode,
@@ -1779,10 +1979,12 @@ local function OnSlashCommand(msg)
 				tostring(state.lastApplyResult), tostring(state.lastApplyOk), tostring(state.lastApplyErr),
 				tostring(state.showRetries), tostring(state.hiddenTicks))
 		end
-		PrintChat("secureCall=%s mawGuard=%s checked=%s buggy=%s viaDelegate=%s",
+		PrintChat("secureCall=%s mawGuard=%s checked=%s buggy=%s viaDelegate=%s driverHidden=%s alphaCovered=%s",
 			tostring(state.secureMechanism), tostring(state.mawGuardInstalled),
 			tostring(state.mawGuardChecked), tostring(state.mawGuardDemonstrated),
-			tostring(state.mawGuardViaDelegate))
+			tostring(state.mawGuardViaDelegate), tostring(state.driverHidden),
+			tostring(state.alphaCovered))
+		PrintChat("%s", TaintProbeLine())
 		-- Account-specific troubleshooting: which character/account is this,
 		-- and is there a leftover legacy file on it?
 		local char = (UnitName and UnitName("player")) or "?"
