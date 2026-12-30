@@ -1,5 +1,5 @@
 --[[--------------------------------------------------------------------------
-    QuestTrackerImp - Core.lua   v2.2.8
+    QuestTrackerImp - Core.lua   v2.2.9
 
     Controls the Blizzard objective/quest tracker, permanently.
 
@@ -81,6 +81,7 @@ local state = {
 	driverHidden = false, -- visibility state driver currently hides the tracker
 	alphaCovered = false, -- we forced tracker alpha to 0 (driver-pending cover)
 	nativeAlpha = 1, -- tracker alpha to restore when un-covering
+	pendingCollapse = nil, -- collapse state deferred until combat ends (secure click)
 	lastHeaderStyleWanted = nil, -- last value we wrote to the header (nil = never)
 	instanceHideNoticeShown = false, -- chat note for minimize-hidden-in-instance
 	moduleList = nil, -- cached Blizzard tracker module list for feed restore
@@ -111,7 +112,7 @@ local state = {
 -- This file's version, so we can prove which build is running and spot a
 -- stray/second copy of this addon (the one remaining way the same symptoms
 -- can appear: an old folder still loaded from another addons directory).
-local ADDON_VERSION = "2.2.8"
+local ADDON_VERSION = "2.2.9"
 
 -- Snapshot of Blizzard's own sound function. /qti debug reports whether it is
 -- still that exact function, which proves this addon is not sitting on a
@@ -581,8 +582,29 @@ local function FindHeaderToggleButton(tracker)
 	if not header then
 		return nil
 	end
-	return header.MinimizeButton or header.ExpandButton
+	local named = header.MinimizeButton or header.ExpandButton
 		or header.CollapseButton or header.ToggleButton
+	if named then
+		return named
+	end
+	-- Template variants may not parent-key the button: the header template's
+	-- only Button child is the +/- toggle (its other children are the title
+	-- FontString and background Texture).
+	if type(header.GetChildren) == "function" then
+		local results = { pcall(header.GetChildren, header) }
+		if results[1] then
+			for i = 2, #results do
+				local child = results[i]
+				if type(child) == "table" and type(child.GetObjectType) == "function" then
+					local okType, objType = pcall(child.GetObjectType, child)
+					if okType and objType == "Button" then
+						return child
+					end
+				end
+			end
+		end
+	end
+	return nil
 end
 
 local function ApplyCollapsedState(tracker, collapsed)
@@ -596,6 +618,18 @@ local function ApplyCollapsedState(tracker, collapsed)
 	end
 	if IsCollapsed(tracker) == collapsed then
 		return true
+	end
+	if InCombat() then
+		-- The secure-button click (and any SetCollapsed) must not run from
+		-- addon code in combat: on Forever securecallfunction does not
+		-- sanitize Lua calls from a tainted caller (v2.2.9 stack evidence:
+		-- UpdateAll via securecallfunction(manager.Init) threw the secret
+		-- aura error blamed on us). Defer to PLAYER_REGEN_ENABLED instead.
+		state.pendingCollapse = collapsed
+		state.lastApplyResult = collapsed and "collapse" or "expand"
+		state.lastApplyOk = false
+		state.lastApplyErr = "deferred until combat ends"
+		return false
 	end
 	state.wantedCollapsed = collapsed
 	state.weSetCollapsed = true
@@ -638,6 +672,18 @@ local function ApplyCollapsedState(tracker, collapsed)
 		state.lastApplyErr = "state did not change (overridden)"
 	end
 	return state.lastApplyOk
+end
+
+local function FlushPendingCollapse()
+	local want = state.pendingCollapse
+	state.pendingCollapse = nil
+	if want == nil then
+		return
+	end
+	local tracker = GetTracker()
+	if tracker and HasModernAPI(tracker) and IsCollapsed(tracker) ~= want then
+		ApplyCollapsedState(tracker, want)
+	end
 end
 
 -- ############################################################################
@@ -1226,6 +1272,23 @@ end
 -- ############################################################################
 
 DisableManagerFeed = function()
+	-- v2.2.9: on state-driver clients the feed is NEVER disconnected. Proof
+	-- from the field stack: ApplyMode -> RestoreManagerFeed ->
+	-- securecallfunction(manager.Init) -> UpdateAll -> LayoutContents ->
+	-- ShouldShowMawBuffs threw "Auras cannot be accessed when secret while
+	-- tainted by 'QuestTrackerImp'" -- i.e. securecallfunction did not
+	-- sanitize the Lua manager call from addon code on this client at all.
+	-- RemoveAllModules lands on the same UpdateAll tail, so disconnecting
+	-- the feed is equally poisonous. Visibility driver + alpha cover
+	-- (SetTrackerShown) hide the tracker without touching the manager;
+	-- the feed disconnect below remains only for legacy clients without
+	-- RegisterStateDriver. Trade-off on modern clients: modules keep
+	-- updating while hidden, so objective chimes are no longer silenced
+	-- structurally by an empty module list.
+	if type(RegisterStateDriver) == "function" then
+		state.managerOff = false
+		return true
+	end
 	if type(ObjectiveTrackerManager) ~= "table" then
 		return false
 	end
@@ -1248,6 +1311,8 @@ local function RestoreManagerFeed()
 	end
 	local manager = ObjectiveTrackerManager
 	state.managerOff = false
+	-- Legacy/no-driver clients only (see DisableManagerFeed: on driver
+	-- clients managerOff never becomes true, so this is unreachable there).
 	-- Each step is Blizzard's own function run through the secure tier:
 	-- Init()/UpdateAll() land on the same ManageFramePositions tail as
 	-- SetCollapsed, so a direct call here tainted the shared delegate on
@@ -1513,6 +1578,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
 		ScheduleApply(0.2)
 	elseif event == "PLAYER_REGEN_ENABLED" then
 		FlushPendingVisibility()
+		FlushPendingCollapse()
 		if B().mode == "hide" then
 			ScheduleApply(0.5)
 		end
